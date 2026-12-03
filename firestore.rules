@@ -1,0 +1,377 @@
+rules_version = '2';
+
+// ===============================================================
+// Lentera Ilmu — MTs Al Ikhsan Beji
+// Cloud Firestore Security Rules
+// ===============================================================
+//
+// AUTHENTICATION & AUTHORIZATION SETUP:
+// - Public read-only OPAC access (`books` and `settings/library`) is enabled
+//   so students can browse catalog availability, shelf codes, and library
+//   branding on `/katalog` without logging in. Neither contains PII.
+// - Sensitive records (`students`, `loans`) and ALL write operations across
+//   every collection require `isLibrarian()`.
+// - Currently, this internal school app has NO public user registration UI —
+//   the school admin manually creates librarian Email/Password accounts in
+//   Firebase Console (Authentication -> Users). Therefore, `isLibrarian()`
+//   permits authenticated Email/Password staff accounts
+//   (`sign_in_provider == 'password'`) as well as users with the server-minted
+//   `librarian == true` custom claim.
+//
+// SECURITY RECOMMENDATION (IMPORTANT):
+// - If public self-registration or non-librarian (e.g. student) Email/Password
+//   accounts are EVER enabled in the future — or to harden against direct
+//   Firebase Auth signUp API calls — remove the `sign_in_provider == 'password'`
+//   fallback from `isLibrarian()` and require ONLY the server-minted custom
+//   claim `librarian == true` (set via Firebase Admin SDK):
+//     import { getAuth } from "firebase-admin/auth";
+//     await getAuth().setCustomUserClaims(uid, { librarian: true });
+//   After setting the claim, the librarian must refresh their ID token
+//   (e.g., `await user.getIdToken(true)` or sign out and sign back in).
+//
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: books (PUBLIC READ for OPAC `/katalog`; librarian-only writes)
+// Document ID: auto-generated (`bookId`)
+// Fields:
+//   - isbn: string (required, 1..64 chars)
+//   - title: string (required, 1..200 chars)
+//   - author: string (required, 0..120 chars)
+//   - publisher: string (required, 0..120 chars)
+//   - year: int (required, 1900..2100)
+//   - category: string (required, 1..64 chars)
+//   - shelfCode: string (required, 0..32 chars)
+//   - totalStock: int (required, 1..10000)
+//   - availableStock: int (required, 0..totalStock)
+//   - coverColor: string (required, 1..32 chars)
+//   - coverImage: string (optional, 0..150000 chars; empty, https:// URL, or data:image base64)
+//   - createdAt: string (required, ISO 8601 <= 40 chars, immutable on update)
+//   - updatedAt: string (required, ISO 8601 <= 40 chars)
+//
+// Collection: students (CONTAINS PII — restricted to librarians only)
+// Document ID: auto-generated (`studentId`)
+// Fields:
+//   - nis: string (required, 1..32 chars)
+//   - name: string (required, 1..120 chars)
+//   - className: string (required, 1..64 chars)
+//   - active: bool (required)
+//   - createdAt: string (required, ISO 8601 <= 40 chars, immutable on update)
+//
+// Collection: loans (CONTAINS STUDENT BORROWING RECORDS — restricted to librarians only)
+// Document ID: auto-generated (`loanId`)
+// Fields:
+//   - bookId: string (required, 1..128 chars, immutable on update)
+//   - bookTitle: string (required, 1..200 chars, immutable on update)
+//   - bookIsbn: string (required, 0..64 chars, immutable on update)
+//   - studentId: string (required, 1..128 chars, immutable on update)
+//   - studentNis: string (required, 1..32 chars, immutable on update)
+//   - studentName: string (required, 1..120 chars, immutable on update)
+//   - studentClass: string (required, 0..64 chars, immutable on update)
+//   - borrowDate: string (required, ISO 8601 <= 40 chars, immutable on update)
+//   - dueDate: string (required, ISO 8601 <= 40 chars; updatable while 'dipinjam')
+//   - returnDate: null | string (required; null when 'dipinjam', ISO 8601 <= 40 chars when 'dikembalikan')
+//   - status: string (required, 'dipinjam' | 'dikembalikan'; immutable once 'dikembalikan')
+//   - fineAmount: number (required, 0..100000000; must be 0 on create)
+//   - finePaid: bool (optional; after 'dikembalikan', only false/unset -> true allowed)
+//   - renewCount: int (optional, 0..20; monotonically non-decreasing while 'dipinjam')
+//   - notes: string (optional, 0..300 chars)
+//
+// Collection: settings (ONLY document `library` is permitted; PUBLIC READ, librarian-only create/update)
+// Document ID: `library`
+// Fields:
+//   - libraryName: string (required, 1..120 chars)
+//   - schoolName: string (required, 1..160 chars)
+//   - schoolLogo: string (optional, 0..150000 chars; empty, https:// URL, or data:image base64)
+//   - finePerDay: int (required, 0..1000000)
+//   - maxBooksPerStudent: int (required, 1..20)
+//   - defaultLoanDays: int (required, 1..60)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the caller is authenticated via Firebase Auth.
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the caller is an authorized librarian:
+    // - Allows server-minted `librarian == true` custom claim, OR
+    // - Allows Email/Password staff accounts manually created in Firebase Console
+    //   (no public self-registration UI exists in this internal school app).
+    // NOTE: If self-registration or student Email/Password accounts are ever
+    // enabled later, remove the `sign_in_provider == 'password'` branch and
+    // enforce the server-minted `librarian == true` custom claim exclusively.
+    function isLibrarian() {
+      return isAuthenticated() && (
+        ('librarian' in request.auth.token && request.auth.token.librarian == true) ||
+        ('firebase' in request.auth.token &&
+          request.auth.token.firebase.sign_in_provider == 'password')
+      );
+    }
+
+    // Check if the caller owns a user-scoped resource (standard helper).
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Verify UID hasn't been tampered with on create (standard helper).
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    // Ensure UID field is not modified on update (standard helper).
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    // Validate that all required fields exist in the incoming document.
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate that the incoming document contains ONLY allowed fields.
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate that immutable fields have not changed on update.
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate a required string field's type and length bounds.
+    function validStringLength(field, minLen, maxLen) {
+      return request.resource.data[field] is string &&
+        request.resource.data[field].size() >= minLen &&
+        request.resource.data[field].size() <= maxLen;
+    }
+
+    // Validate an optional string field (if present, must be string within bounds).
+    function isValidOptionalString(field, minLen, maxLen) {
+      return !(field in request.resource.data) ||
+        (request.resource.data[field] is string &&
+          request.resource.data[field].size() >= minLen &&
+          request.resource.data[field].size() <= maxLen);
+    }
+
+    // Validate an optional image string (empty, https:// URL, or raster base64 data URI).
+    function isValidOptionalImage(field, maxLen) {
+      return !(field in request.resource.data) ||
+        (request.resource.data[field] is string &&
+          request.resource.data[field].size() <= maxLen &&
+          (request.resource.data[field] == '' ||
+            request.resource.data[field].matches('^https://.*') ||
+            request.resource.data[field].matches('^data:image/(jpeg|jpg|png|webp|gif);base64,.*')));
+    }
+
+    // Validate ISO 8601 date-time string format (format check + length bound).
+    function isValidDateString(dateStr) {
+      return dateStr is string &&
+        dateStr.size() >= 19 &&
+        dateStr.size() <= 40 &&
+        dateStr.matches("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?(Z|[+-]\\d{2}:\\d{2})$");
+    }
+
+    // ===============================================================
+    // Domain Validators (Called on BOTH create and update)
+    // ===============================================================
+
+    function isValidBook(data) {
+      let requiredFields = [
+        'isbn', 'title', 'author', 'publisher', 'year',
+        'category', 'shelfCode', 'totalStock', 'availableStock',
+        'coverColor', 'createdAt', 'updatedAt'
+      ];
+      let allowedFields = [
+        'isbn', 'title', 'author', 'publisher', 'year',
+        'category', 'shelfCode', 'totalStock', 'availableStock',
+        'coverColor', 'coverImage', 'createdAt', 'updatedAt'
+      ];
+      return hasRequiredFields(requiredFields) &&
+        hasOnlyAllowedFields(allowedFields) &&
+        validStringLength('isbn', 1, 64) &&
+        validStringLength('title', 1, 200) &&
+        validStringLength('author', 0, 120) &&
+        validStringLength('publisher', 0, 120) &&
+        data.year is int && data.year >= 1900 && data.year <= 2100 &&
+        validStringLength('category', 1, 64) &&
+        validStringLength('shelfCode', 0, 32) &&
+        data.totalStock is int && data.totalStock >= 1 && data.totalStock <= 10000 &&
+        data.availableStock is int && data.availableStock >= 0 && data.availableStock <= data.totalStock &&
+        validStringLength('coverColor', 1, 32) &&
+        isValidOptionalImage('coverImage', 150000) &&
+        isValidDateString(data.createdAt) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    function isValidStudent(data) {
+      let requiredFields = ['nis', 'name', 'className', 'active', 'createdAt'];
+      return hasRequiredFields(requiredFields) &&
+        hasOnlyAllowedFields(requiredFields) &&
+        validStringLength('nis', 1, 32) &&
+        validStringLength('name', 1, 120) &&
+        validStringLength('className', 1, 64) &&
+        data.active is bool &&
+        isValidDateString(data.createdAt);
+    }
+
+    function isValidLoan(data) {
+      let requiredFields = [
+        'bookId', 'bookTitle', 'bookIsbn',
+        'studentId', 'studentNis', 'studentName', 'studentClass',
+        'borrowDate', 'dueDate', 'returnDate', 'status', 'fineAmount'
+      ];
+      let allowedFields = [
+        'bookId', 'bookTitle', 'bookIsbn',
+        'studentId', 'studentNis', 'studentName', 'studentClass',
+        'borrowDate', 'dueDate', 'returnDate', 'status', 'fineAmount',
+        'finePaid', 'renewCount', 'notes'
+      ];
+      return hasRequiredFields(requiredFields) &&
+        hasOnlyAllowedFields(allowedFields) &&
+        validStringLength('bookId', 1, 128) &&
+        validStringLength('bookTitle', 1, 200) &&
+        validStringLength('bookIsbn', 0, 64) &&
+        validStringLength('studentId', 1, 128) &&
+        validStringLength('studentNis', 1, 32) &&
+        validStringLength('studentName', 1, 120) &&
+        validStringLength('studentClass', 0, 64) &&
+        isValidDateString(data.borrowDate) &&
+        isValidDateString(data.dueDate) &&
+        data.status in ['dipinjam', 'dikembalikan'] &&
+        (
+          (data.status == 'dipinjam' && data.returnDate == null) ||
+          (data.status == 'dikembalikan' && isValidDateString(data.returnDate))
+        ) &&
+        data.fineAmount is number && data.fineAmount >= 0 && data.fineAmount <= 100000000 &&
+        (!('finePaid' in data) || data.finePaid is bool) &&
+        (!('renewCount' in data) || (data.renewCount is int && data.renewCount >= 0 && data.renewCount <= 20)) &&
+        isValidOptionalString('notes', 0, 300);
+    }
+
+    // Enforce valid loan lifecycle state transitions on update:
+    // 1. 'dipinjam' -> 'dipinjam': loan extension (`dueDate`, `renewCount`, `notes`);
+    //    `renewCount` must not decrease.
+    // 2. 'dipinjam' -> 'dikembalikan': book return (`status`, `returnDate`, `fineAmount`, `finePaid`, `notes`).
+    // 3. 'dikembalikan' -> 'dikembalikan': marking fine paid (`finePaid` from unset/false -> true only).
+    function isValidLoanStatusTransition() {
+      let prev = resource.data.status;
+      let next = request.resource.data.status;
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return (
+        prev == 'dipinjam' &&
+        next == 'dipinjam' &&
+        changed.hasOnly(['dueDate', 'renewCount', 'notes']) &&
+        (
+          !('renewCount' in resource.data) ||
+          ('renewCount' in request.resource.data &&
+            request.resource.data.renewCount >= resource.data.renewCount)
+        )
+      ) || (
+        prev == 'dipinjam' &&
+        next == 'dikembalikan' &&
+        changed.hasOnly(['status', 'returnDate', 'fineAmount', 'finePaid', 'notes'])
+      ) || (
+        prev == 'dikembalikan' &&
+        next == 'dikembalikan' &&
+        changed.hasOnly(['finePaid']) &&
+        (!('finePaid' in resource.data) || resource.data.finePaid == false) &&
+        request.resource.data.finePaid == true
+      );
+    }
+
+    function isValidLibrarySettings(data) {
+      let requiredFields = [
+        'libraryName', 'schoolName', 'finePerDay',
+        'maxBooksPerStudent', 'defaultLoanDays'
+      ];
+      let allowedFields = [
+        'libraryName', 'schoolName', 'schoolLogo',
+        'finePerDay', 'maxBooksPerStudent', 'defaultLoanDays'
+      ];
+      return hasRequiredFields(requiredFields) &&
+        hasOnlyAllowedFields(allowedFields) &&
+        validStringLength('libraryName', 1, 120) &&
+        validStringLength('schoolName', 1, 160) &&
+        isValidOptionalImage('schoolLogo', 150000) &&
+        data.finePerDay is int && data.finePerDay >= 0 && data.finePerDay <= 1000000 &&
+        data.maxBooksPerStudent is int && data.maxBooksPerStudent >= 1 && data.maxBooksPerStudent <= 20 &&
+        data.defaultLoanDays is int && data.defaultLoanDays >= 1 && data.defaultLoanDays <= 60;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Books catalog: public read for OPAC `/katalog`; only librarians may mutate.
+    match /books/{bookId} {
+      allow read: if true;
+      allow create: if isLibrarian() &&
+        isValidBook(request.resource.data);
+      allow update: if isLibrarian() &&
+        isValidBook(request.resource.data) &&
+        areImmutableFieldsUnchanged(['createdAt']);
+      allow delete: if isLibrarian();
+    }
+
+    // Students directory (contains PII such as NIS & name): librarians only.
+    match /students/{studentId} {
+      allow read: if isLibrarian();
+      allow create: if isLibrarian() &&
+        isValidStudent(request.resource.data);
+      allow update: if isLibrarian() &&
+        isValidStudent(request.resource.data) &&
+        areImmutableFieldsUnchanged(['createdAt']);
+      allow delete: if isLibrarian();
+    }
+
+    // Loans & circulation ledger: librarians only; delete denied to preserve audit trail.
+    match /loans/{loanId} {
+      allow read: if isLibrarian();
+      allow create: if isLibrarian() &&
+        isValidLoan(request.resource.data) &&
+        request.resource.data.status == 'dipinjam' &&
+        request.resource.data.returnDate == null &&
+        request.resource.data.fineAmount == 0 &&
+        (!('finePaid' in request.resource.data) || request.resource.data.finePaid == false) &&
+        (!('renewCount' in request.resource.data) || request.resource.data.renewCount == 0);
+      allow update: if isLibrarian() &&
+        isValidLoan(request.resource.data) &&
+        areImmutableFieldsUnchanged([
+          'bookId', 'bookTitle', 'bookIsbn',
+          'studentId', 'studentNis', 'studentName', 'studentClass',
+          'borrowDate'
+        ]) &&
+        isValidLoanStatusTransition();
+      // Preserve borrowing & fine history; prevent client-side deletion.
+      allow delete: if false;
+    }
+
+    // Library settings (`settings/library` only): public read for OPAC branding; librarian-only writes.
+    match /settings/{docId} {
+      allow read: if docId == 'library';
+      allow create: if isLibrarian() &&
+        docId == 'library' &&
+        isValidLibrarySettings(request.resource.data);
+      allow update: if isLibrarian() &&
+        docId == 'library' &&
+        isValidLibrarySettings(request.resource.data);
+      allow delete: if false;
+    }
+
+    // Default deny: block all other collections and subcollections.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="14" fill="#0f5c4d" />
+  <!-- Lantern Cap -->
+  <path d="M25 14H39M32 9V14" stroke="#fdfcf9" stroke-width="3" stroke-linecap="round" />
+  <!-- Lantern Body -->
+  <path d="M22 21C22 17.134 25.134 14 29 14H35C38.866 14 42 17.134 42 21V34H22V21Z" fill="#fdfcf9" fill-opacity="0.18" stroke="#fdfcf9" stroke-width="3" />
+  <!-- Lantern Flame -->
+  <path d="M32 20C32 20 36 24.4 36 27.2C36 29.3 34.2 31 32 31C29.8 31 28 29.3 28 27.2C28 24.4 32 20 32 20Z" fill="#fdfcf9" />
+  <!-- Open Book Base -->
+  <path d="M11 41C11 39.343 12.343 38 14 38H25C28.866 38 32 41.134 32 45V53C32 50.791 30.209 49 28 49H14C12.343 49 11 47.657 11 46V41Z" fill="#fdfcf9" />
+  <path d="M53 41C53 39.343 51.657 38 50 38H39C35.134 38 32 41.134 32 45V53C32 50.791 33.791 49 36 49H50C51.657 49 53 47.657 53 46V41Z" fill="#e6efe9" />
+</svg>
