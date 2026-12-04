@@ -89,6 +89,15 @@ body {
   animation: splash-slide 1.25s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
+/* Ensure html5-qrcode mobile camera video renders visibly on iOS & Android */
+.barcode-reader-box video {
+  width: 100% !important;
+  height: auto !important;
+  min-height: 240px;
+  display: block !important;
+  object-fit: cover;
+}
+
 @media print {
   body:has(#printable-student-card) * {
     visibility: hidden;
